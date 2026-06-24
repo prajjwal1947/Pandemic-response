@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { getDbClient } from './db';
-import { encryptVitalsPayload } from './utils/crypto';
+import { encryptVitalsPayloadAsync } from './utils/crypto';
 
 const router = Router();
 
@@ -21,7 +21,7 @@ router.get('/hospital-status', async (req: Request, res: Response) => {
         console.error(err);
         res.status(500).json({ error: 'Internal Server Error' });
     } finally {
-        if (client) await client.end();
+        if (client) client.release();
     }
 });
 
@@ -33,27 +33,43 @@ router.post('/reserve-dose', async (req: Request, res: Response) => {
 
     try {
         client = await getDbClient();
+        await client.query('BEGIN');
 
-        // 1. Check stock
-        const stockRes = await client.query('SELECT count FROM inventory WHERE item_name = $1', ['Pfizer-Batch-A']);
+        // Lock the inventory row so concurrent reservations cannot overbook.
+        const stockRes = await client.query(
+            'SELECT count FROM inventory WHERE item_name = $1 FOR UPDATE',
+            ['Pfizer-Batch-A']
+        );
+        if (stockRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Inventory not found' });
+        }
+
         const currentStock = stockRes.rows[0].count;
 
         if (currentStock <= 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({ error: 'No doses available' });
         }
 
-        // 2. Decrement stock
         await client.query('UPDATE inventory SET count = count - 1 WHERE item_name = $1', ['Pfizer-Batch-A']);
-
-        // 3. Create reservation
         await client.query('INSERT INTO reservations (patient_id, status, timestamp) VALUES ($1, $2, NOW())', [patientId, 'CONFIRMED']);
+        await client.query('COMMIT');
 
         res.json({ success: true, message: 'Dose reserved' });
+
     } catch (err) {
+        if (client) {
+            try {
+                await client.query('ROLLBACK');
+            } catch {
+                // Ignore rollback failures and return the original error.
+            }
+        }
         console.error(err);
         res.status(500).json({ error: 'Internal Server Error' });
     } finally {
-        if (client) await client.end();
+        if (client) client.release();
     }
 });
 
@@ -61,11 +77,12 @@ router.post('/reserve-dose', async (req: Request, res: Response) => {
 
 // POST /ingest-vitals
 // Accepts a batch of patient vitals, encrypts them, and acknowledges receipt.
-router.post('/ingest-vitals', (req: Request, res: Response) => {
+// introduce worker thread here
+
+router.post('/ingest-vitals', async (req: Request, res: Response) => {
     const { vitals } = req.body;
 
-    const encrypted = encryptVitalsPayload(vitals);
-    // A production system would persist the encrypted payload here.
+    const encrypted = await encryptVitalsPayloadAsync(vitals);
 
     res.json({ success: true, message: 'Vitals ingested', checksum: encrypted.slice(0, 12) });
 });

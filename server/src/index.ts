@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import { createServer } from 'http';
 import { Server, Socket } from 'socket.io';
 import router from './routes';
-import { getDbClient } from './db';
+import { closeDbPool, getDbClient } from './db';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
@@ -46,9 +46,19 @@ const initDb = async () => {
   } catch (err) {
     console.error('Database initialization failed:', err);
   } finally {
-    if (client) await client.end();
+    if (client) client.release();
   }
 };
+
+process.on('SIGINT', async () => {
+  await closeDbPool();
+  process.exit(0);
+});
+
+process.on('SIGTERM', async () => {
+  await closeDbPool();
+  process.exit(0);
+});
 
 // WebSocket: Patient Vitals Stream
 // Real-time patient vitals stream
